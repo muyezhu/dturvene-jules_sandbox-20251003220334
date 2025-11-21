@@ -1,362 +1,693 @@
+use crossbeam_channel::{bounded, select_biased, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoplightState {
     Red,
     Green,
     Yellow,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 enum StoplightEvent {
     TimerTick,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StoplightFsm {
     state: StoplightState,
-    timer_ticks_in_state: u32, // Counter for how long we've been in the current state
+    timer_ticks_in_state: u32,
 }
 
-impl StoplightFsm {
-    fn new() -> Self {
-        StoplightFsm {
-            state: StoplightState::Red, // Initial state
+impl Default for StoplightFsm {
+    fn default() -> Self {
+        Self {
+            state: StoplightState::Red,
             timer_ticks_in_state: 0,
         }
     }
+}
 
-    // Constants for state durations (in TimerTicks)
+impl StoplightFsm {
     const RED_DURATION: u32 = 5;
     const GREEN_DURATION: u32 = 4;
     const YELLOW_DURATION: u32 = 1;
 
-    fn handle_event(&mut self, event: StoplightEvent) {
+    fn step(&self, event: StoplightEvent) -> (Self, Option<StoplightState>) {
         match event {
             StoplightEvent::TimerTick => {
-                self.timer_ticks_in_state += 1;
-                let mut next_state = self.state; // Default to current state
+                let mut next = *self;
+                next.timer_ticks_in_state = next.timer_ticks_in_state.saturating_add(1);
 
-                match self.state {
-                    StoplightState::Red => {
-                        if self.timer_ticks_in_state >= Self::RED_DURATION {
-                            next_state = StoplightState::Green;
-                        }
+                let transition = match self.state {
+                    StoplightState::Red if next.timer_ticks_in_state >= Self::RED_DURATION => {
+                        Some(StoplightState::Green)
                     }
-                    StoplightState::Green => {
-                        if self.timer_ticks_in_state >= Self::GREEN_DURATION {
-                            next_state = StoplightState::Yellow;
-                        }
+                    StoplightState::Green if next.timer_ticks_in_state >= Self::GREEN_DURATION => {
+                        Some(StoplightState::Yellow)
                     }
-                    StoplightState::Yellow => {
-                        if self.timer_ticks_in_state >= Self::YELLOW_DURATION {
-                            next_state = StoplightState::Red;
-                        }
+                    StoplightState::Yellow
+                        if next.timer_ticks_in_state >= Self::YELLOW_DURATION =>
+                    {
+                        Some(StoplightState::Red)
                     }
-                }
+                    _ => None,
+                };
 
-                if self.state != next_state {
-                    println!("Stoplight changing from {:?} to {:?}", self.state, next_state);
-                    self.state = next_state;
-                    self.timer_ticks_in_state = 0; // Reset timer for new state
+                if let Some(new_state) = transition {
+                    next.state = new_state;
+                    next.timer_ticks_in_state = 0;
+                    (next, Some(new_state))
+                } else {
+                    (next, None)
                 }
             }
         }
     }
 }
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CrosswalkState {
     DontWalk,
     Walk,
     BlinkingDontWalk,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 enum CrosswalkEvent {
     TimerTick,
     ButtonPress,
-    // Event from stoplight to signal it's safe to walk
-    StoplightIsRed,
-    // Event from stoplight to signal it's no longer safe
-    StoplightIsNotRed,
+    StoplightStateChange(StoplightState),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CrosswalkFsm {
     state: CrosswalkState,
     timer_ticks_in_state: u32,
-    button_pressed_waiting_for_red: bool, // Flag to remember if button was pressed
+    button_pressed_waiting_for_red: bool,
 }
 
-impl CrosswalkFsm {
-    fn new() -> Self {
-        CrosswalkFsm {
+impl Default for CrosswalkFsm {
+    fn default() -> Self {
+        Self {
             state: CrosswalkState::DontWalk,
             timer_ticks_in_state: 0,
             button_pressed_waiting_for_red: false,
         }
     }
+}
 
-    // Constants for state durations
-    const WALK_DURATION: u32 = 3; // How long "Walk" stays on
-    const BLINKING_DURATION: u32 = 2; // How long "DontWalk" blinks
+impl CrosswalkFsm {
+    const WALK_DURATION: u32 = 3;
+    const BLINKING_DURATION: u32 = 2;
 
-    fn handle_event(&mut self, event: CrosswalkEvent, stoplight_state: StoplightState) {
-        let mut next_state = self.state;
-        match event {
+    fn step(
+        &self,
+        event: CrosswalkEvent,
+        current_stoplight_state: StoplightState,
+    ) -> (Self, Option<CrosswalkState>) {
+        let mut next = *self;
+
+        let transition = match event {
             CrosswalkEvent::TimerTick => {
-                self.timer_ticks_in_state += 1;
+                next.timer_ticks_in_state = next.timer_ticks_in_state.saturating_add(1);
                 match self.state {
-                    CrosswalkState::Walk => {
-                        if self.timer_ticks_in_state >= Self::WALK_DURATION {
-                            next_state = CrosswalkState::BlinkingDontWalk;
-                        }
+                    CrosswalkState::Walk if next.timer_ticks_in_state >= Self::WALK_DURATION => {
+                        Some(CrosswalkState::BlinkingDontWalk)
                     }
-                    CrosswalkState::BlinkingDontWalk => {
-                        if self.timer_ticks_in_state >= Self::BLINKING_DURATION {
-                            next_state = CrosswalkState::DontWalk;
-                        }
+                    CrosswalkState::BlinkingDontWalk
+                        if next.timer_ticks_in_state >= Self::BLINKING_DURATION =>
+                    {
+                        Some(CrosswalkState::DontWalk)
                     }
-                    CrosswalkState::DontWalk => {
-                        // If button was pressed and light is now Red, transition to Walk
-                        if self.button_pressed_waiting_for_red && stoplight_state == StoplightState::Red {
-                            next_state = CrosswalkState::Walk;
-                            self.button_pressed_waiting_for_red = false; // Reset flag
-                        }
+                    CrosswalkState::DontWalk
+                        if self.button_pressed_waiting_for_red
+                            && current_stoplight_state == StoplightState::Red =>
+                    {
+                        next.button_pressed_waiting_for_red = false;
+                        Some(CrosswalkState::Walk)
                     }
+                    _ => None,
                 }
             }
             CrosswalkEvent::ButtonPress => {
-                println!("Crosswalk button pressed.");
                 if self.state == CrosswalkState::DontWalk {
-                    if stoplight_state == StoplightState::Red {
-                        // If light is already red, transition immediately
-                        next_state = CrosswalkState::Walk;
+                    if current_stoplight_state == StoplightState::Red {
+                        Some(CrosswalkState::Walk)
                     } else {
-                        // Otherwise, set flag and wait for StoplightIsRed event (or for timer tick when light is red)
-                        self.button_pressed_waiting_for_red = true;
-                        println!("Crosswalk waiting for stoplight to be Red.");
+                        next.button_pressed_waiting_for_red = true;
+                        None
                     }
-                }
-                // If already Walk or Blinking, button press is ignored or could reset timer (not implemented here)
-            }
-            CrosswalkEvent::StoplightIsRed => {
-                // This event is triggered by the main loop when stoplight turns red
-                if self.state == CrosswalkState::DontWalk && self.button_pressed_waiting_for_red {
-                    next_state = CrosswalkState::Walk;
-                    self.button_pressed_waiting_for_red = false;
+                } else {
+                    None
                 }
             }
-            CrosswalkEvent::StoplightIsNotRed => {
-                // If stoplight is no longer red, ensure crosswalk is not in Walk state
-                if self.state == CrosswalkState::Walk || self.state == CrosswalkState::BlinkingDontWalk {
-                    next_state = CrosswalkState::DontWalk;
-                    println!("Stoplight no longer red, forcing Crosswalk to DontWalk.");
+            CrosswalkEvent::StoplightStateChange(new_state) => {
+                if new_state == StoplightState::Red {
+                    if self.state == CrosswalkState::DontWalk && self.button_pressed_waiting_for_red
+                    {
+                        next.button_pressed_waiting_for_red = false;
+                        Some(CrosswalkState::Walk)
+                    } else {
+                        None
+                    }
+                } else if matches!(self.state, CrosswalkState::Walk | CrosswalkState::BlinkingDontWalk)
+                {
+                    next.button_pressed_waiting_for_red = false;
+                    Some(CrosswalkState::DontWalk)
+                } else {
+                    None
                 }
-                 self.button_pressed_waiting_for_red = false; // Cancel any pending walk request
             }
-        }
+        };
 
-        if self.state != next_state {
-            println!("Crosswalk changing from {:?} to {:?}", self.state, next_state);
-            self.state = next_state;
-            self.timer_ticks_in_state = 0; // Reset timer for new state
-        } else if event == CrosswalkEvent::TimerTick && self.state == CrosswalkState::DontWalk && self.button_pressed_waiting_for_red && stoplight_state == StoplightState::Red {
-            // Special case: TimerTick while waiting for red, and light is now red
-             println!("Crosswalk changing from {:?} to {:?}", self.state, CrosswalkState::Walk);
-            self.state = CrosswalkState::Walk;
-            self.timer_ticks_in_state = 0;
-            self.button_pressed_waiting_for_red = false;
+        if let Some(new_state) = transition {
+            next.state = new_state;
+            next.timer_ticks_in_state = 0;
+            (next, Some(new_state))
+        } else {
+            (next, None)
         }
     }
 }
 
-fn main() {
-    let mut stoplight = StoplightFsm::new();
-    let mut crosswalk = CrosswalkFsm::new();
+#[derive(Debug)]
+enum StoplightMsg {
+    Event(StoplightEvent),
+    Shutdown,
+}
 
-    println!("Initial Stoplight State: {:?}", stoplight.state);
-    println!("Initial Crosswalk State: {:?}", crosswalk.state);
-    println!("--- Starting simulation ---");
+#[derive(Debug)]
+enum CrosswalkMsg {
+    Event(CrosswalkEvent),
+    Shutdown,
+}
 
-    // Simulate a button press for the crosswalk after a few ticks
-    let crosswalk_button_press_tick = 3;
+struct CrosswalkInputs {
+    from_timer: Receiver<CrosswalkMsg>,
+    from_stoplight: Receiver<CrosswalkMsg>,
+}
 
-    for tick in 0..20 { // Simulate 20 ticks
-        println!("\n--- Tick {} ---", tick);
+fn stoplight_thread(
+    receiver: Receiver<StoplightMsg>,
+    crosswalk_sender: Sender<CrosswalkMsg>,
+) {
+    let mut fsm = StoplightFsm::default();
+    println!("Stoplight thread started with state {:?}", fsm.state);
 
-        // 1. Handle Stoplight Event
-        stoplight.handle_event(StoplightEvent::TimerTick);
-        println!("Stoplight is now: {:?}", stoplight.state);
+    loop {
+        match receiver.recv() {
+            Ok(StoplightMsg::Event(event)) => {
+                let previous_state = fsm.state;
+                let (next_fsm, transition) = fsm.step(event);
+                fsm = next_fsm;
 
-        // 2. Check for crosswalk button press at specific tick
-        if tick == crosswalk_button_press_tick {
-            println!("== Pedestrian button pressed at tick {} ==", tick);
-            crosswalk.handle_event(CrosswalkEvent::ButtonPress, stoplight.state);
+                if let Some(new_state) = transition {
+                    println!(
+                        "Stoplight changing from {:?} to {:?}",
+                        previous_state, new_state
+                    );
+                    if crosswalk_sender
+                        .send(CrosswalkMsg::Event(CrosswalkEvent::StoplightStateChange(
+                            new_state,
+                        )))
+                        .is_err()
+                    {
+                        println!("Crosswalk channel dropped; stopping stoplight thread");
+                        break;
+                    }
+                }
+
+                println!("Stoplight state: {:?}", fsm.state);
+            }
+            Ok(StoplightMsg::Shutdown) => {
+                let _ = crosswalk_sender.send(CrosswalkMsg::Shutdown);
+                break;
+            }
+            Err(_) => {
+                let _ = crosswalk_sender.send(CrosswalkMsg::Shutdown);
+                break;
+            }
+        }
+    }
+
+    println!("Stoplight thread exiting");
+}
+
+fn crosswalk_thread(inputs: CrosswalkInputs) {
+    let CrosswalkInputs {
+        from_timer,
+        from_stoplight,
+    } = inputs;
+
+    let mut fsm = CrosswalkFsm::default();
+    let mut stoplight_state = StoplightState::Red;
+
+    println!("Crosswalk thread started with state {:?}", fsm.state);
+
+    'event_loop: loop {
+        select_biased! {
+            recv(from_stoplight) -> msg => {
+                match msg {
+                    Ok(CrosswalkMsg::Event(CrosswalkEvent::StoplightStateChange(new_state))) => {
+                        stoplight_state = new_state;
+                        let previous_state = fsm.state;
+                        let (next_fsm, transition) =
+                            fsm.step(CrosswalkEvent::StoplightStateChange(new_state), stoplight_state);
+                        fsm = next_fsm;
+
+                        if let Some(next_state) = transition {
+                            println!(
+                                "Crosswalk changing from {:?} to {:?}",
+                                previous_state, next_state
+                            );
+                        }
+
+                        println!("Crosswalk state: {:?}", fsm.state);
+                    }
+                    Ok(CrosswalkMsg::Shutdown) | Err(_) => break 'event_loop,
+                    Ok(other) => {
+                        // Timer events must not arrive on the stoplight channel.
+                        println!("Ignoring unexpected message on stoplight channel: {:?}", other);
+                    }
+                }
+                continue;
+            },
+            recv(from_timer) -> msg => {
+                match msg {
+                    Ok(CrosswalkMsg::Event(event)) => {
+                        let previous_state = fsm.state;
+                        let (next_fsm, transition) = fsm.step(event, stoplight_state);
+                        fsm = next_fsm;
+
+                        if let Some(next_state) = transition {
+                            if matches!(event, CrosswalkEvent::StoplightStateChange(state) if state != StoplightState::Red)
+                                && next_state == CrosswalkState::DontWalk
+                            {
+                                println!(
+                                    "Stoplight changed away from Red; forcing crosswalk from {:?} to {:?}",
+                                    previous_state, next_state
+                                );
+                            } else {
+                                println!(
+                                    "Crosswalk changing from {:?} to {:?}",
+                                    previous_state, next_state
+                                );
+                            }
+                        }
+
+                        println!("Crosswalk state: {:?}", fsm.state);
+                    }
+                    Ok(CrosswalkMsg::Shutdown) | Err(_) => break 'event_loop,
+                }
+            }
+        }
+    }
+
+    println!("Crosswalk thread exiting");
+}
+
+fn timer_thread(
+    stoplight_sender: Sender<StoplightMsg>,
+    crosswalk_timer_sender: Sender<CrosswalkMsg>,
+    total_ticks: u32,
+    button_press_tick: Option<u32>,
+) {
+    println!("Timer thread started");
+
+    for tick in 0..total_ticks {
+        println!("\n=== Timer tick {} ===", tick);
+
+        if stoplight_sender
+            .send(StoplightMsg::Event(StoplightEvent::TimerTick))
+            .is_err()
+        {
+            println!("Stoplight thread unavailable; timer stopping");
+            break;
         }
 
-        // 3. Determine if stoplight state change affects crosswalk
-        // This is a simplified way to send an event; a more robust system might use channels or callbacks.
-        // We need to capture the previous stoplight state to detect a change to Red or from Red.
-        let _previous_stoplight_state_for_crosswalk_logic = stoplight.state; // Assume it was handled this tick.
-                                                                      // A more accurate way would be to store state *before* handle_event
+        if crosswalk_timer_sender
+            .send(CrosswalkMsg::Event(CrosswalkEvent::TimerTick))
+            .is_err()
+        {
+            println!("Crosswalk thread unavailable; timer stopping");
+            break;
+        }
 
-        // If stoplight just turned Red, inform crosswalk
-        // This logic is a bit tricky because stoplight.handle_event might have changed its state.
-        // For simplicity, we'll use the current stoplight.state. A better approach would be to
-        // get the state *before* stoplight.handle_event and *after* to see if it turned red *this tick*.
-        // Or, the stoplight FSM itself could emit an event "TurnedRed".
-        // For now, the crosswalk's TimerTick handler also checks if it's waiting and light is red.
+        if Some(tick) == button_press_tick
+            && crosswalk_timer_sender
+                .send(CrosswalkMsg::Event(CrosswalkEvent::ButtonPress))
+                .is_err()
+        {
+            println!("Crosswalk thread unavailable during button press; timer stopping");
+            break;
+        }
 
-        // 4. Handle Crosswalk Event (TimerTick)
-        // We also need to inform the crosswalk if the light is red or not for its internal logic.
-        let current_stoplight_state = stoplight.state; // Get current state after stoplight processed its tick
-
-        // If the stoplight just turned red this tick (which we infer by checking its current state,
-        // assuming it was not red before its own TimerTick handling if it changed)
-        // OR if the stoplight is no longer red
-        // This part is tricky. The crosswalk `handle_event` for TimerTick already has logic
-        // to transition to Walk if button_pressed_waiting_for_red is true and stoplight is Red.
-        // Let's refine the crosswalk events.
-        // Instead of StoplightIsRed/StoplightIsNotRed events triggered from main loop like this,
-        // the crosswalk's TimerTick and ButtonPress handlers will directly use the passed `stoplight.state`.
-        // The StoplightIsRed / StoplightIsNotRed events in CrosswalkEvent enum can be removed or re-purposed
-        // if we had a more direct communication from StoplightFSM.
-        // For now, the existing crosswalk handle_event logic which takes stoplight_state as a parameter is sufficient.
-
-        crosswalk.handle_event(CrosswalkEvent::TimerTick, current_stoplight_state);
-        println!("Crosswalk is now: {:?}", crosswalk.state);
-
-
-        // Simulate time passing
-        thread::sleep(Duration::from_millis(500)); // Sleep for 0.5 seconds per tick
+        thread::sleep(Duration::from_millis(500));
     }
-    println!("\n--- Simulation finished ---");
+
+    let _ = stoplight_sender.send(StoplightMsg::Shutdown);
+    let _ = crosswalk_timer_sender.send(CrosswalkMsg::Shutdown);
+
+    println!("Timer thread finished");
+}
+
+fn main() {
+    let (stoplight_tx, stoplight_rx) = bounded::<StoplightMsg>(128);
+    let (crosswalk_timer_tx, crosswalk_timer_rx) = bounded::<CrosswalkMsg>(128);
+    let (crosswalk_stoplight_tx, crosswalk_stoplight_rx) = bounded::<CrosswalkMsg>(128);
+
+    let stoplight_handle = thread::spawn(move || {
+        stoplight_thread(stoplight_rx, crosswalk_stoplight_tx);
+    });
+
+    let crosswalk_handle = thread::spawn(move || {
+        crosswalk_thread(CrosswalkInputs {
+            from_timer: crosswalk_timer_rx,
+            from_stoplight: crosswalk_stoplight_rx,
+        });
+    });
+
+    let timer_stoplight_tx = stoplight_tx.clone();
+    let timer_crosswalk_tx = crosswalk_timer_tx.clone();
+    let timer_handle = thread::spawn(move || {
+        timer_thread(timer_stoplight_tx, timer_crosswalk_tx, 20, Some(3));
+    });
+
+    drop(stoplight_tx);
+    drop(crosswalk_timer_tx);
+
+    timer_handle.join().expect("Timer thread panicked");
+    stoplight_handle.join().expect("Stoplight thread panicked");
+    crosswalk_handle.join().expect("Crosswalk thread panicked");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*; // Import everything from the outer scope (main.rs)
+    use super::*;
+    use proptest::prelude::*;
+
+    fn simulate_tick(
+        stoplight: &mut StoplightFsm,
+        crosswalk: &mut CrosswalkFsm,
+        stoplight_state: &mut StoplightState,
+        button_pressed: bool,
+    ) {
+        let (next_stoplight, transition) = stoplight.step(StoplightEvent::TimerTick);
+        *stoplight = next_stoplight;
+
+        if let Some(new_state) = transition {
+            *stoplight_state = new_state;
+            let (next_crosswalk, _) = crosswalk.step(
+                CrosswalkEvent::StoplightStateChange(new_state),
+                *stoplight_state,
+            );
+            *crosswalk = next_crosswalk;
+        } else {
+            *stoplight_state = stoplight.state;
+        }
+
+        let (next_crosswalk, _) =
+            crosswalk.step(CrosswalkEvent::TimerTick, *stoplight_state);
+        *crosswalk = next_crosswalk;
+
+        if button_pressed {
+            let (next_crosswalk, _) =
+                crosswalk.step(CrosswalkEvent::ButtonPress, *stoplight_state);
+            *crosswalk = next_crosswalk;
+        }
+    }
+
+    fn deterministic_trace(total_ticks: u32, button_press_ticks: &[u32]) -> Vec<(StoplightState, CrosswalkState)> {
+        let mut stoplight = StoplightFsm::default();
+        let mut crosswalk = CrosswalkFsm::default();
+        let mut stoplight_state = stoplight.state;
+        let mut trace = Vec::with_capacity(total_ticks as usize);
+
+        for tick in 0..total_ticks {
+            let button = button_press_ticks.contains(&tick);
+            simulate_tick(&mut stoplight, &mut crosswalk, &mut stoplight_state, button);
+            trace.push((stoplight_state, crosswalk.state));
+        }
+
+        trace
+    }
 
     #[test]
     fn test_stoplight_cycle() {
-        let mut fsm = StoplightFsm::new();
+        let mut fsm = StoplightFsm::default();
         assert_eq!(fsm.state, StoplightState::Red);
 
-        // Tick through Red state
-        for _ in 0..StoplightFsm::RED_DURATION {
-            fsm.handle_event(StoplightEvent::TimerTick);
+        for tick in 1..=StoplightFsm::RED_DURATION {
+            let (next, transition) = fsm.step(StoplightEvent::TimerTick);
+            if tick == StoplightFsm::RED_DURATION {
+                assert_eq!(transition, Some(StoplightState::Green));
+            } else {
+                assert!(transition.is_none());
+            }
+            fsm = next;
         }
         assert_eq!(fsm.state, StoplightState::Green);
-        assert_eq!(fsm.timer_ticks_in_state, 0); // Timer should reset
 
-        // Tick through Green state
-        for _ in 0..StoplightFsm::GREEN_DURATION {
-            fsm.handle_event(StoplightEvent::TimerTick);
+        for tick in 1..=StoplightFsm::GREEN_DURATION {
+            let (next, transition) = fsm.step(StoplightEvent::TimerTick);
+            if tick == StoplightFsm::GREEN_DURATION {
+                assert_eq!(transition, Some(StoplightState::Yellow));
+            } else {
+                assert!(transition.is_none());
+            }
+            fsm = next;
         }
         assert_eq!(fsm.state, StoplightState::Yellow);
-        assert_eq!(fsm.timer_ticks_in_state, 0);
 
-        // Tick through Yellow state
-        for _ in 0..StoplightFsm::YELLOW_DURATION {
-            fsm.handle_event(StoplightEvent::TimerTick);
+        for tick in 1..=StoplightFsm::YELLOW_DURATION {
+            let (next, transition) = fsm.step(StoplightEvent::TimerTick);
+            if tick == StoplightFsm::YELLOW_DURATION {
+                assert_eq!(transition, Some(StoplightState::Red));
+            } else {
+                assert!(transition.is_none());
+            }
+            fsm = next;
         }
         assert_eq!(fsm.state, StoplightState::Red);
-        assert_eq!(fsm.timer_ticks_in_state, 0);
     }
 
     #[test]
     fn test_crosswalk_button_press_when_stoplight_red() {
-        let mut crosswalk_fsm = CrosswalkFsm::new();
-        assert_eq!(crosswalk_fsm.state, CrosswalkState::DontWalk);
+        let mut fsm = CrosswalkFsm::default();
+        assert_eq!(fsm.state, CrosswalkState::DontWalk);
 
-        // Simulate button press when stoplight is Red
-        crosswalk_fsm.handle_event(CrosswalkEvent::ButtonPress, StoplightState::Red);
-        assert_eq!(crosswalk_fsm.state, CrosswalkState::Walk);
-        assert_eq!(crosswalk_fsm.timer_ticks_in_state, 0);
+        let (next, transition) = fsm.step(CrosswalkEvent::ButtonPress, StoplightState::Red);
+        assert_eq!(transition, Some(CrosswalkState::Walk));
+        fsm = next;
+        assert_eq!(fsm.state, CrosswalkState::Walk);
 
-        // Tick through Walk state
-        for _ in 0..CrosswalkFsm::WALK_DURATION {
-            crosswalk_fsm.handle_event(CrosswalkEvent::TimerTick, StoplightState::Red);
+        for tick in 1..=CrosswalkFsm::WALK_DURATION {
+            let (next, transition) = fsm.step(CrosswalkEvent::TimerTick, StoplightState::Red);
+            if tick == CrosswalkFsm::WALK_DURATION {
+                assert_eq!(transition, Some(CrosswalkState::BlinkingDontWalk));
+            } else {
+                assert!(transition.is_none());
+            }
+            fsm = next;
         }
-        assert_eq!(crosswalk_fsm.state, CrosswalkState::BlinkingDontWalk);
-        assert_eq!(crosswalk_fsm.timer_ticks_in_state, 0);
+        assert_eq!(fsm.state, CrosswalkState::BlinkingDontWalk);
 
-        // Tick through BlinkingDontWalk state
-        for _ in 0..CrosswalkFsm::BLINKING_DURATION {
-            crosswalk_fsm.handle_event(CrosswalkEvent::TimerTick, StoplightState::Red);
+        for tick in 1..=CrosswalkFsm::BLINKING_DURATION {
+            let (next, transition) = fsm.step(CrosswalkEvent::TimerTick, StoplightState::Red);
+            if tick == CrosswalkFsm::BLINKING_DURATION {
+                assert_eq!(transition, Some(CrosswalkState::DontWalk));
+            } else {
+                assert!(transition.is_none());
+            }
+            fsm = next;
         }
-        assert_eq!(crosswalk_fsm.state, CrosswalkState::DontWalk);
-        assert_eq!(crosswalk_fsm.timer_ticks_in_state, 0);
+        assert_eq!(fsm.state, CrosswalkState::DontWalk);
     }
 
     #[test]
     fn test_crosswalk_button_press_when_stoplight_green_then_red() {
-        let mut crosswalk_fsm = CrosswalkFsm::new();
-        assert_eq!(crosswalk_fsm.state, CrosswalkState::DontWalk);
+        let mut fsm = CrosswalkFsm::default();
 
-        // Simulate button press when stoplight is Green
-        crosswalk_fsm.handle_event(CrosswalkEvent::ButtonPress, StoplightState::Green);
-        assert_eq!(crosswalk_fsm.state, CrosswalkState::DontWalk); // Should not change yet
-        assert!(crosswalk_fsm.button_pressed_waiting_for_red);
+        let (next, transition) = fsm.step(CrosswalkEvent::ButtonPress, StoplightState::Green);
+        assert!(transition.is_none());
+        fsm = next;
+        assert_eq!(fsm.state, CrosswalkState::DontWalk);
+        assert!(fsm.button_pressed_waiting_for_red);
 
-        // Simulate some time passing, stoplight still Green
-        crosswalk_fsm.handle_event(CrosswalkEvent::TimerTick, StoplightState::Green);
-        assert_eq!(crosswalk_fsm.state, CrosswalkState::DontWalk);
-        assert!(crosswalk_fsm.button_pressed_waiting_for_red);
+        let (next, transition) = fsm.step(CrosswalkEvent::TimerTick, StoplightState::Green);
+        assert!(transition.is_none());
+        fsm = next;
+        assert!(fsm.button_pressed_waiting_for_red);
 
-        // Simulate stoplight turning Red (via TimerTick to crosswalk while stoplight is Red)
-        crosswalk_fsm.handle_event(CrosswalkEvent::TimerTick, StoplightState::Red);
-        assert_eq!(crosswalk_fsm.state, CrosswalkState::Walk); // Now it should change
-        assert!(!crosswalk_fsm.button_pressed_waiting_for_red);
-        assert_eq!(crosswalk_fsm.timer_ticks_in_state, 0);
+        let (next, transition) = fsm.step(
+            CrosswalkEvent::StoplightStateChange(StoplightState::Red),
+            StoplightState::Red,
+        );
+        assert_eq!(transition, Some(CrosswalkState::Walk));
+        fsm = next;
+        assert_eq!(fsm.state, CrosswalkState::Walk);
+        assert!(!fsm.button_pressed_waiting_for_red);
     }
 
     #[test]
     fn test_crosswalk_forced_to_dont_walk_if_stoplight_not_red() {
-        let mut crosswalk_fsm = CrosswalkFsm::new();
-        // Make it Walk
-        crosswalk_fsm.handle_event(CrosswalkEvent::ButtonPress, StoplightState::Red);
-        assert_eq!(crosswalk_fsm.state, CrosswalkState::Walk);
+        let mut fsm = CrosswalkFsm::default();
 
-        // Simulate stoplight turning Green. Crosswalk should be forced to DontWalk.
-        // In our current main loop, this is implicitly handled by passing the new stoplight state
-        // to the crosswalk's TimerTick.
-        // We can also use the (currently unused by main loop) StoplightIsNotRed event for a more direct test.
-        crosswalk_fsm.handle_event(CrosswalkEvent::StoplightIsNotRed, StoplightState::Green);
-        assert_eq!(crosswalk_fsm.state, CrosswalkState::DontWalk);
-        assert_eq!(crosswalk_fsm.timer_ticks_in_state, 0);
+        let (next, transition) = fsm.step(CrosswalkEvent::ButtonPress, StoplightState::Red);
+        assert_eq!(transition, Some(CrosswalkState::Walk));
+        fsm = next;
+        assert_eq!(fsm.state, CrosswalkState::Walk);
 
-        // Test with BlinkingDontWalk state
-        crosswalk_fsm.handle_event(CrosswalkEvent::ButtonPress, StoplightState::Red); // Go to Walk
-        for _ in 0..CrosswalkFsm::WALK_DURATION { // Go to Blinking
-            crosswalk_fsm.handle_event(CrosswalkEvent::TimerTick, StoplightState::Red);
+        let (next, transition) = fsm.step(
+            CrosswalkEvent::StoplightStateChange(StoplightState::Green),
+            StoplightState::Green,
+        );
+        assert_eq!(transition, Some(CrosswalkState::DontWalk));
+        fsm = next;
+        assert_eq!(fsm.state, CrosswalkState::DontWalk);
+        assert!(!fsm.button_pressed_waiting_for_red);
+
+        let (next, transition) = fsm.step(CrosswalkEvent::ButtonPress, StoplightState::Red);
+        assert_eq!(transition, Some(CrosswalkState::Walk));
+        fsm = next;
+
+        for tick in 1..=CrosswalkFsm::WALK_DURATION {
+            let (next, transition) = fsm.step(CrosswalkEvent::TimerTick, StoplightState::Red);
+            if tick == CrosswalkFsm::WALK_DURATION {
+                assert_eq!(transition, Some(CrosswalkState::BlinkingDontWalk));
+            } else {
+                assert!(transition.is_none());
+            }
+            fsm = next;
         }
-        assert_eq!(crosswalk_fsm.state, CrosswalkState::BlinkingDontWalk);
-        crosswalk_fsm.handle_event(CrosswalkEvent::StoplightIsNotRed, StoplightState::Green);
-        assert_eq!(crosswalk_fsm.state, CrosswalkState::DontWalk);
-        assert_eq!(crosswalk_fsm.timer_ticks_in_state, 0);
+
+        let (next, transition) = fsm.step(
+            CrosswalkEvent::StoplightStateChange(StoplightState::Green),
+            StoplightState::Green,
+        );
+        assert_eq!(transition, Some(CrosswalkState::DontWalk));
+        fsm = next;
+        assert_eq!(fsm.state, CrosswalkState::DontWalk);
     }
 
     #[test]
     fn test_crosswalk_button_press_ignored_if_not_dont_walk() {
-        let mut crosswalk_fsm = CrosswalkFsm::new();
-        crosswalk_fsm.handle_event(CrosswalkEvent::ButtonPress, StoplightState::Red); // -> Walk
-        assert_eq!(crosswalk_fsm.state, CrosswalkState::Walk);
-        let current_ticks = crosswalk_fsm.timer_ticks_in_state;
+        let mut fsm = CrosswalkFsm::default();
 
-        crosswalk_fsm.handle_event(CrosswalkEvent::ButtonPress, StoplightState::Red); // Press button again
-        assert_eq!(crosswalk_fsm.state, CrosswalkState::Walk); // State should not change
-        assert_eq!(crosswalk_fsm.timer_ticks_in_state, current_ticks); // Ticks should not reset
+        let (next, transition) = fsm.step(CrosswalkEvent::ButtonPress, StoplightState::Red);
+        assert_eq!(transition, Some(CrosswalkState::Walk));
+        fsm = next;
+        let current_ticks = fsm.timer_ticks_in_state;
 
-        for _ in 0..CrosswalkFsm::WALK_DURATION {
-             crosswalk_fsm.handle_event(CrosswalkEvent::TimerTick, StoplightState::Red);
+        let (next, transition) = fsm.step(CrosswalkEvent::ButtonPress, StoplightState::Red);
+        assert!(transition.is_none());
+        fsm = next;
+        assert_eq!(fsm.timer_ticks_in_state, current_ticks);
+
+        for tick in 1..=CrosswalkFsm::WALK_DURATION {
+            let (next, transition) = fsm.step(CrosswalkEvent::TimerTick, StoplightState::Red);
+            if tick == CrosswalkFsm::WALK_DURATION {
+                assert_eq!(transition, Some(CrosswalkState::BlinkingDontWalk));
+            } else {
+                assert!(transition.is_none());
+            }
+            fsm = next;
         }
-        assert_eq!(crosswalk_fsm.state, CrosswalkState::BlinkingDontWalk); // -> BlinkingDontWalk
-        let current_ticks_blinking = crosswalk_fsm.timer_ticks_in_state;
+        assert_eq!(fsm.state, CrosswalkState::BlinkingDontWalk);
+        let blinking_ticks = fsm.timer_ticks_in_state;
 
-        crosswalk_fsm.handle_event(CrosswalkEvent::ButtonPress, StoplightState::Red); // Press button again
-        assert_eq!(crosswalk_fsm.state, CrosswalkState::BlinkingDontWalk); // State should not change
-        assert_eq!(crosswalk_fsm.timer_ticks_in_state, current_ticks_blinking); // Ticks should not reset
+        let (next, transition) = fsm.step(CrosswalkEvent::ButtonPress, StoplightState::Red);
+        assert!(transition.is_none());
+        fsm = next;
+        assert_eq!(fsm.state, CrosswalkState::BlinkingDontWalk);
+        assert_eq!(fsm.timer_ticks_in_state, blinking_ticks);
+    }
+
+    #[test]
+    fn crosswalk_respects_stoplight_transition_order() {
+        // Trigger a walk cycle and ensure the crosswalk leaves WALK on the exact tick
+        // the stoplight changes away from Red.
+        let trace = deterministic_trace(20, &[2]);
+
+        let first_walk_tick = trace
+            .iter()
+            .position(|(_, cw)| *cw == CrosswalkState::Walk)
+            .expect("crosswalk never entered Walk");
+        // Walk must coincide with a Red stoplight.
+        assert_eq!(trace[first_walk_tick].0, StoplightState::Red);
+
+        let first_non_red_tick = trace
+            .iter()
+            .position(|(sl, _)| *sl != StoplightState::Red)
+            .expect("stoplight never left Red");
+
+        let (_, crosswalk_state) = trace[first_non_red_tick];
+        assert_eq!(
+            crosswalk_state,
+            CrosswalkState::DontWalk,
+            "Crosswalk should already be at DontWalk when stoplight first leaves Red"
+        );
+    }
+
+    #[test]
+    fn button_press_same_tick_stoplight_turns_red() {
+        let mut stoplight = StoplightFsm::default();
+        let mut crosswalk = CrosswalkFsm::default();
+        let mut stoplight_state = stoplight.state;
+
+        for _ in 0..StoplightFsm::RED_DURATION {
+            simulate_tick(&mut stoplight, &mut crosswalk, &mut stoplight_state, false);
+        }
+        for _ in 0..StoplightFsm::GREEN_DURATION {
+            simulate_tick(&mut stoplight, &mut crosswalk, &mut stoplight_state, false);
+        }
+
+        simulate_tick(&mut stoplight, &mut crosswalk, &mut stoplight_state, true);
+        assert_eq!(stoplight_state, StoplightState::Red);
+        assert_eq!(crosswalk.state, CrosswalkState::Walk);
+    }
+
+    #[test]
+    fn button_press_same_tick_stoplight_leaves_red() {
+        let mut stoplight = StoplightFsm::default();
+        let mut crosswalk = CrosswalkFsm::default();
+        let mut stoplight_state = stoplight.state;
+
+        simulate_tick(&mut stoplight, &mut crosswalk, &mut stoplight_state, true);
+        assert_eq!(crosswalk.state, CrosswalkState::Walk);
+
+        for _ in 0..StoplightFsm::RED_DURATION.saturating_sub(2) {
+            simulate_tick(&mut stoplight, &mut crosswalk, &mut stoplight_state, false);
+        }
+
+        simulate_tick(&mut stoplight, &mut crosswalk, &mut stoplight_state, true);
+        assert_eq!(stoplight_state, StoplightState::Green);
+        assert_eq!(crosswalk.state, CrosswalkState::DontWalk);
+    }
+
+    proptest! {
+        #[test]
+        fn crosswalk_never_walks_when_stoplight_not_red(button_flags in proptest::collection::vec(any::<bool>(), 1..40)) {
+            let mut stoplight = StoplightFsm::default();
+            let mut crosswalk = CrosswalkFsm::default();
+            let mut stoplight_state = stoplight.state;
+
+            for button in button_flags {
+                simulate_tick(&mut stoplight, &mut crosswalk, &mut stoplight_state, button);
+
+                if crosswalk.state != CrosswalkState::DontWalk {
+                    prop_assert_eq!(stoplight_state, StoplightState::Red);
+                }
+
+                let max_duration = match crosswalk.state {
+                    CrosswalkState::DontWalk => u32::MAX,
+                    CrosswalkState::Walk => CrosswalkFsm::WALK_DURATION,
+                    CrosswalkState::BlinkingDontWalk => CrosswalkFsm::BLINKING_DURATION,
+                };
+                prop_assert!(crosswalk.timer_ticks_in_state < max_duration);
+            }
+        }
     }
 }
